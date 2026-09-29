@@ -1,5 +1,4 @@
 import 'package:firebase_auth/firebase_auth.dart';
-import 'package:firebase_crashlytics/firebase_crashlytics.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_animate/flutter_animate.dart';
@@ -25,7 +24,6 @@ class _RegisterScreenState extends ConsumerState<RegisterScreen> {
   final _phoneCtrl = TextEditingController();
   final _otpCtrl   = TextEditingController();
 
-  String? _verificationId;
   bool _step2    = false;
   bool _sending  = false;
   bool _verifying = false;
@@ -65,57 +63,32 @@ class _RegisterScreenState extends ConsumerState<RegisterScreen> {
 
     setState(() => _sending = true);
 
-    await FirebaseAuth.instance.verifyPhoneNumber(
-      phoneNumber: phone,
-      timeout: const Duration(seconds: 60),
-      verificationCompleted: (PhoneAuthCredential credential) async {
-        // Android auto-retrieval read the SMS itself. Mark the flow busy so
-        // a manual "Verify" tap can't race it — the second attempt would
-        // consume an already-used code and flash a "code expired" error.
-        if (_verifying) return;
-        setState(() => _verifying = true);
-        await _signInWithCredential(credential);
-      },
-      verificationFailed: (FirebaseAuthException e) {
-        // Record the real Firebase code/message so OTP-send failures that fall
-        // through to the generic message (e.g. iOS app-verification failures)
-        // can be diagnosed. Non-fatal — never disrupts the flow.
-        FirebaseCrashlytics.instance.recordError(
-          e,
-          null,
-          reason: 'verifyPhoneNumber failed (register): ${e.code}',
-          information: ['code=${e.code}', 'message=${e.message}'],
-          fatal: false,
-        );
-        setState(() => _sending = false);
-        // TEMP DEBUG: surface the raw Firebase code on screen so we can
-        // diagnose OTP-send failures directly (Crashlytics non-fatals weren't
-        // uploading). Remove once the real cause is confirmed.
-        _showError(
-          '${friendlyAuthError(
-            e,
-            isAr: _isAr,
-            fallbackEn: 'Could not send the code. Please try again.',
-            fallbackAr: 'تعذّر إرسال الرمز. حاول مرة أخرى.',
-          )}\n[debug: ${e.code}]\nmsg: ${e.message}',
-        );
-      },
-      codeSent: (String verificationId, int? resendToken) {
-        setState(() {
-          _verificationId = verificationId;
-          _sending = false;
-          _step2 = true;
-        });
-      },
-      codeAutoRetrievalTimeout: (String verificationId) {
-        _verificationId = verificationId;
-      },
-    );
+    // The backend sends the SMS (Firebase Phone Auth's SMS step was blocked
+    // by Firebase anti-abuse; see backend/services/otp.py).
+    try {
+      await ref
+          .read(apiServiceProvider)
+          .sendOtp(phone, lang: _isAr ? 'ar' : 'en');
+      if (!mounted) return;
+      setState(() {
+        _sending = false;
+        _step2 = true;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _sending = false);
+      _showError(friendlyOtpError(
+        e,
+        isAr: _isAr,
+        fallbackEn: 'Could not send the code. Please try again.',
+        fallbackAr: 'تعذّر إرسال الرمز. حاول مرة أخرى.',
+      ));
+    }
   }
 
   // ── Verify OTP ───────────────────────────────────────────────
   Future<void> _verifyCode() async {
-    if (_verifying) return; // auto-retrieval already signing in
+    if (_verifying) return; // double tap
     final code = _otpCtrl.text.trim();
     if (code.length != 6) {
       _showError(_isAr
@@ -123,31 +96,31 @@ class _RegisterScreenState extends ConsumerState<RegisterScreen> {
           : 'Enter the 6-digit code');
       return;
     }
-    if (_verificationId == null) return;
 
     setState(() => _verifying = true);
 
+    final String customToken;
     try {
-      final credential = PhoneAuthProvider.credential(
-        verificationId: _verificationId!,
-        smsCode: code,
-      );
-      await _signInWithCredential(credential);
-    } on FirebaseAuthException catch (e) {
+      customToken =
+          await ref.read(apiServiceProvider).verifyOtp(_fullPhone, code);
+    } catch (e) {
+      if (!mounted) return;
       setState(() => _verifying = false);
-      _showError(friendlyAuthError(
+      _showError(friendlyOtpError(
         e,
         isAr: _isAr,
         fallbackEn: 'Could not verify the code. Please try again.',
         fallbackAr: 'تعذّر التحقق من الرمز. حاول مرة أخرى.',
       ));
+      return;
     }
+    await _signInWithCustomToken(customToken);
   }
 
-  Future<void> _signInWithCredential(PhoneAuthCredential credential) async {
+  Future<void> _signInWithCustomToken(String customToken) async {
     try {
       final userCredential =
-          await FirebaseAuth.instance.signInWithCredential(credential);
+          await FirebaseAuth.instance.signInWithCustomToken(customToken);
       final idToken = await userCredential.user!.getIdToken();
 
       await ref.read(authProvider.notifier).completePhoneAuth(
@@ -168,9 +141,6 @@ class _RegisterScreenState extends ConsumerState<RegisterScreen> {
     } on FirebaseAuthException catch (e) {
       if (!mounted) return;
       setState(() => _verifying = false);
-      // If the parallel auto-retrieval sign-in already succeeded, this
-      // failure is just the losing side of the race — don't surface it.
-      if (ref.read(authProvider).isAuthenticated) return;
       _showError(friendlyAuthError(
         e,
         isAr: _isAr,
@@ -180,7 +150,6 @@ class _RegisterScreenState extends ConsumerState<RegisterScreen> {
     } catch (e) {
       if (!mounted) return;
       setState(() => _verifying = false);
-      if (ref.read(authProvider).isAuthenticated) return;
       _showError(_isAr
           ? 'حدث خطأ. حاول مجدداً.'
           : 'Something went wrong. Try again.');
@@ -499,6 +468,8 @@ class _OtpField extends StatelessWidget {
     return TextField(
       controller: controller,
       autofocus: true,
+      // Lets iOS (and Android autofill) offer the code from the SMS.
+      autofillHints: const [AutofillHints.oneTimeCode],
       keyboardType: TextInputType.number,
       inputFormatters: [
         FilteringTextInputFormatter.digitsOnly,

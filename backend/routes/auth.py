@@ -1,12 +1,106 @@
 import os
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from firebase_admin import auth as firebase_auth
-from models.user import PhoneVerifyRequest, UserUpdate, UserResponse, AdminPhoneVerify
+from models.user import (
+    PhoneVerifyRequest, UserUpdate, UserResponse, AdminPhoneVerify,
+    OtpSendRequest, OtpVerifyRequest,
+)
 from services import firestore as db
+from services import otp
 from services import postgres as pg
 from dependencies import require_user
 
 router = APIRouter(prefix="/auth", tags=["Auth"])
+
+
+# ─── Backend-issued OTP ───────────────────────────────────────
+# The app no longer uses Firebase Phone Auth to send the SMS (see
+# services/otp.py). It calls /otp/send, then /otp/verify, signs in with
+# the returned custom token, and continues to /phone-verify as before.
+@router.post("/otp/send")
+def otp_send(data: OtpSendRequest, request: Request):
+    phone = otp.normalize_saudi_mobile(data.phone)
+    if not phone:
+        raise HTTPException(status_code=400, detail="INVALID_PHONE")
+    lang = data.lang if data.lang in ("en", "ar") else "en"
+    try:
+        otp.send_code(phone, _client_ip(request), lang,
+                      fixed_code=_review_numbers().get(phone))
+    except otp.OtpError as e:
+        raise _otp_http_error(e)
+    return {"sent": True}
+
+
+@router.post("/otp/verify")
+def otp_verify(data: OtpVerifyRequest):
+    """
+    Verify the SMS code and return a Firebase custom token for the phone's
+    Firebase user — the SAME uid it had under Firebase Phone Auth, so the
+    profile, orders, saved cards and staff record all carry over.
+    """
+    phone = otp.normalize_saudi_mobile(data.phone)
+    if not phone:
+        raise HTTPException(status_code=400, detail="INVALID_PHONE")
+    try:
+        otp.verify_code(phone, data.code.strip())
+    except otp.OtpError as e:
+        raise _otp_http_error(e)
+
+    uid = _firebase_uid_for_phone(phone)
+    token = firebase_auth.create_custom_token(uid)
+    return {"custom_token": token.decode()}
+
+
+def _firebase_uid_for_phone(phone: str) -> str:
+    try:
+        user = firebase_auth.get_user_by_phone_number(phone)
+    except firebase_auth.UserNotFoundError:
+        try:
+            user = firebase_auth.create_user(phone_number=phone)
+        except firebase_auth.PhoneNumberAlreadyExistsError:
+            # A parallel request created it first.
+            user = firebase_auth.get_user_by_phone_number(phone)
+    if user.disabled:
+        raise HTTPException(status_code=403, detail="ACCOUNT_DISABLED")
+    return user.uid
+
+
+def _client_ip(request: Request) -> str:
+    """
+    The caller's IP. On Cloud Run, Google's front end APPENDS the real
+    client IP to X-Forwarded-For, so the last entry is the trustworthy one
+    (earlier entries can be forged by the client).
+    """
+    forwarded = request.headers.get("x-forwarded-for", "")
+    if forwarded:
+        return forwarded.split(",")[-1].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def _otp_http_error(e: "otp.OtpError") -> HTTPException:
+    headers = {"Retry-After": str(e.retry_after)} if e.retry_after else None
+    return HTTPException(status_code=e.status, detail=e.code, headers=headers)
+
+
+def _review_numbers() -> dict:
+    """
+    Store-review logins: OTP_REVIEW_NUMBERS="+966500000001:123456,…".
+    These never get an SMS; the fixed code works (still subject to expiry
+    and attempt limits). Staff numbers are refused here, so a guessable
+    code can never open the staff screens.
+    """
+    staff = _allowed_staff_phones()
+    numbers = {}
+    for entry in os.getenv("OTP_REVIEW_NUMBERS", "").split(","):
+        phone, _, code = entry.strip().partition(":")
+        phone = otp.normalize_saudi_mobile(phone)
+        if not phone or len(code) != 6 or not code.isdigit():
+            continue
+        if phone in staff:
+            print(f"[AUTH] Ignoring review number {otp.mask(phone)}: it is a staff number.")
+            continue
+        numbers[phone] = code
+    return numbers
 
 
 # ─── Pre-OTP account check ────────────────────────────────────
@@ -45,7 +139,7 @@ def phone_verify(data: PhoneVerifyRequest):
         )
 
     uid = decoded["uid"]
-    phone = decoded.get("phone_number", "")
+    phone = _phone_of(decoded)
 
     # Check Firestore
     user_data = db.get_user(uid)
@@ -154,6 +248,21 @@ def delete_user(user_id: str, decoded: dict = Depends(require_user)):
     return None
 
 
+def _phone_of(decoded: dict) -> str:
+    """
+    The verified phone number behind an ID token. Firebase includes the
+    phone_number claim when the user record has one; fall back to the
+    record itself so custom-token sign-ins never depend on that.
+    """
+    phone = decoded.get("phone_number")
+    if not phone:
+        try:
+            phone = firebase_auth.get_user(decoded["uid"]).phone_number
+        except Exception as e:
+            print(f"[AUTH] Could not load user record for phone: {e}")
+    return phone or ""
+
+
 # ─── Admin Login via Phone OTP ────────────────────────────────
 def _normalize_phone(p: str) -> str:
     """Strip spaces/dashes so '+966 5..' and '+9665..' compare equal."""
@@ -193,7 +302,7 @@ def verify_admin_phone(data: AdminPhoneVerify):
             detail=f"Invalid token: {str(e)}",
         )
 
-    phone = _normalize_phone(decoded.get("phone_number", ""))
+    phone = _normalize_phone(_phone_of(decoded))
     if phone not in allowed:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,

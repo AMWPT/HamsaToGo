@@ -23,7 +23,6 @@ class AdminLoginScreen extends ConsumerStatefulWidget {
 class _AdminLoginScreenState extends ConsumerState<AdminLoginScreen> {
   final _phoneCtrl = TextEditingController();
   final _otpCtrl = TextEditingController();
-  String? _verificationId;
 
   bool _step2 = false; // true = showing OTP field
   bool _sending = false; // waiting for SMS
@@ -55,72 +54,62 @@ class _AdminLoginScreenState extends ConsumerState<AdminLoginScreen> {
 
     setState(() => _sending = true);
 
-    await FirebaseAuth.instance.verifyPhoneNumber(
-      phoneNumber: phone,
-      timeout: const Duration(seconds: 60),
-      verificationCompleted: (PhoneAuthCredential credential) async {
-        // Android auto-retrieval read the SMS itself. Mark the flow busy so
-        // a manual "Verify" tap can't race it — the second attempt would
-        // consume an already-used code and flash a "code expired" error.
-        if (_verifying) return;
-        setState(() => _verifying = true);
-        await _signInWithCredential(credential);
-      },
-      verificationFailed: (FirebaseAuthException e) {
-        setState(() => _sending = false);
-        _showError(friendlyAuthError(
-          e,
-          isAr: _isAr,
-          fallbackEn: 'Could not send the code. Please try again.',
-          fallbackAr: 'تعذّر إرسال الرمز. حاول مرة أخرى.',
-        ));
-      },
-      codeSent: (String verificationId, int? resendToken) {
-        setState(() {
-          _verificationId = verificationId;
-          _sending = false;
-          _step2 = true;
-        });
-      },
-      codeAutoRetrievalTimeout: (String verificationId) {
-        _verificationId = verificationId;
-      },
-    );
+    // The backend sends the SMS (Firebase Phone Auth's SMS step was blocked
+    // by Firebase anti-abuse; see backend/services/otp.py).
+    try {
+      await ref
+          .read(apiServiceProvider)
+          .sendOtp(phone, lang: _isAr ? 'ar' : 'en');
+      if (!mounted) return;
+      setState(() {
+        _sending = false;
+        _step2 = true;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _sending = false);
+      _showError(friendlyOtpError(
+        e,
+        isAr: _isAr,
+        fallbackEn: 'Could not send the code. Please try again.',
+        fallbackAr: 'تعذّر إرسال الرمز. حاول مرة أخرى.',
+      ));
+    }
   }
 
   // ── Verify OTP ───────────────────────────────────────────────
   Future<void> _verifyCode() async {
-    if (_verifying) return; // auto-retrieval already signing in
+    if (_verifying) return; // double tap
     final code = _otpCtrl.text.trim();
     if (code.length != 6) {
       _showError(_isAr ? 'أدخل الرمز المكوّن من 6 أرقام' : 'Enter the 6-digit code');
       return;
     }
-    if (_verificationId == null) return;
 
     setState(() => _verifying = true);
 
+    final String customToken;
     try {
-      final credential = PhoneAuthProvider.credential(
-        verificationId: _verificationId!,
-        smsCode: code,
-      );
-      await _signInWithCredential(credential);
-    } on FirebaseAuthException catch (e) {
+      customToken =
+          await ref.read(apiServiceProvider).verifyOtp(_fullPhone, code);
+    } catch (e) {
+      if (!mounted) return;
       setState(() => _verifying = false);
-      _showError(friendlyAuthError(
+      _showError(friendlyOtpError(
         e,
         isAr: _isAr,
         fallbackEn: 'Could not verify the code. Please try again.',
         fallbackAr: 'تعذّر التحقق من الرمز. حاول مرة أخرى.',
       ));
+      return;
     }
+    await _signInWithCustomToken(customToken);
   }
 
-  Future<void> _signInWithCredential(PhoneAuthCredential credential) async {
+  Future<void> _signInWithCustomToken(String customToken) async {
     try {
       final userCredential =
-          await FirebaseAuth.instance.signInWithCredential(credential);
+          await FirebaseAuth.instance.signInWithCustomToken(customToken);
       final idToken = await userCredential.user!.getIdToken();
 
       final success =
@@ -140,9 +129,6 @@ class _AdminLoginScreenState extends ConsumerState<AdminLoginScreen> {
     } on FirebaseAuthException catch (e) {
       if (!mounted) return;
       setState(() => _verifying = false);
-      // If the parallel auto-retrieval sign-in already succeeded, this
-      // failure is just the losing side of the race — don't surface it.
-      if (ref.read(authProvider).isAuthenticated) return;
       _showError(friendlyAuthError(
         e,
         isAr: _isAr,
@@ -152,7 +138,6 @@ class _AdminLoginScreenState extends ConsumerState<AdminLoginScreen> {
     } catch (e) {
       if (!mounted) return;
       setState(() => _verifying = false);
-      if (ref.read(authProvider).isAuthenticated) return;
       _showError(_isAr ? 'حدث خطأ. حاول مجدداً.' : 'Something went wrong. Try again.');
     }
   }
@@ -424,6 +409,8 @@ class _OtpField extends StatelessWidget {
       child: TextField(
         controller: controller,
         autofocus: true,
+        // Lets iOS (and Android autofill) offer the code from the SMS.
+        autofillHints: const [AutofillHints.oneTimeCode],
         keyboardType: TextInputType.number,
         inputFormatters: [
           FilteringTextInputFormatter.digitsOnly,

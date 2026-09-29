@@ -3,8 +3,20 @@ from typing import Optional
 from datetime import datetime
 
 
+class OtpSendRequest(BaseModel):
+    """Ask the backend to SMS a sign-in code."""
+    phone: str                        # Saudi mobile, e.g. +9665XXXXXXXX
+    lang: Optional[str] = None        # SMS language ('en' | 'ar')
+
+
+class OtpVerifyRequest(BaseModel):
+    """Exchange an SMS code for a Firebase custom token."""
+    phone: str
+    code: str
+
+
 class PhoneVerifyRequest(BaseModel):
-    """Sent after Firebase phone OTP verification."""
+    """Sent after the app signs in to Firebase (phone OTP or custom token)."""
     id_token: str           # Firebase ID token from client
     full_name: Optional[str] = None   # Required only for new users (register)
     lang: Optional[str] = None        # Preferred language ('en' | 'ar')

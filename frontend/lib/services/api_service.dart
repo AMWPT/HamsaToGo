@@ -51,7 +51,26 @@ class ApiService {
     return (res.data as Map<String, dynamic>)['exists'] == true;
   }
 
-  /// Called after Firebase phone OTP verification.
+  /// Ask the backend to SMS a sign-in code. The backend sends it itself
+  /// (via Unifonic) — Firebase Phone Auth's SMS step is no longer used.
+  Future<void> sendOtp(String phone, {String? lang}) async {
+    await _dio.post('/auth/otp/send', data: {
+      'phone': phone,
+      if (lang != null) 'lang': lang,
+    });
+  }
+
+  /// Exchange the SMS code for a Firebase custom token, to sign in with
+  /// FirebaseAuth.signInWithCustomToken.
+  Future<String> verifyOtp(String phone, String code) async {
+    final res = await _dio.post('/auth/otp/verify', data: {
+      'phone': phone,
+      'code': code,
+    });
+    return (res.data as Map<String, dynamic>)['custom_token'] as String;
+  }
+
+  /// Called after the app signs in to Firebase with the OTP's custom token.
   /// [fullName] is required only for new users (register flow).
   Future<Map<String, dynamic>> phoneVerify({
     required String idToken,
